@@ -18,6 +18,7 @@ class UserController extends Controller
 {
     public function addAddress(Request $request): JsonResponse
     {
+        $request->merge(['user_id' => $request->user()->id]);
         $validator = Validator::make($request->all(), [
             'user_id'      => 'required|exists:app_users,id',
             'label'        => 'nullable|string|max:50',
@@ -42,13 +43,13 @@ class UserController extends Controller
 
     public function updateAddress(Request $request, int $id): JsonResponse
     {
-        $address = UserAddress::findOrFail($id);
+        $address = UserAddress::where('user_id', $request->user()->id)->findOrFail($id);
         $validator = Validator::make($request->all(), [
             'label'        => 'nullable|string|max:50',
-            'address_line' => 'nullable|string|max:255',
-            'city'         => 'nullable|string|max:100',
-            'state'        => 'nullable|string|max:100',
-            'pincode'      => 'nullable|string|max:10',
+            'address_line' => 'sometimes|required|string|max:255',
+            'city'         => 'sometimes|required|string|max:100',
+            'state'        => 'sometimes|required|string|max:100',
+            'pincode'      => 'sometimes|required|string|max:10',
             'lat'          => 'nullable|numeric|between:-90,90',
             'lng'          => 'nullable|numeric|between:-180,180',
             'is_default'   => 'nullable|boolean',
@@ -63,9 +64,9 @@ class UserController extends Controller
         return response()->json(['status' => true, 'message' => 'Address updated', 'data' => $address->fresh()]);
     }
 
-    public function deleteAddress(int $id): JsonResponse
+    public function deleteAddress(Request $request, int $id): JsonResponse
     {
-        $address = UserAddress::findOrFail($id);
+        $address = UserAddress::where('user_id', $request->user()->id)->findOrFail($id);
         $wasDefault = $address->is_default;
         $userId = $address->user_id;
         $address->delete();
@@ -75,15 +76,18 @@ class UserController extends Controller
         return response()->json(['status' => true, 'message' => 'Address deleted']);
     }
 
-    public function listAddresses(int $userId): JsonResponse
+    public function listAddresses(Request $request, int $userId): JsonResponse
     {
+        if ((int) $request->user()->id !== $userId) {
+            return response()->json(['status' => false, 'message' => 'Forbidden.'], 403);
+        }
         $addresses = UserAddress::where('user_id', $userId)->orderByDesc('is_default')->get();
         return response()->json(['status' => true, 'data' => $addresses]);
     }
 
-    public function setDefaultAddress(int $id): JsonResponse
+    public function setDefaultAddress(Request $request, int $id): JsonResponse
     {
-        $address = UserAddress::findOrFail($id);
+        $address = UserAddress::where('user_id', $request->user()->id)->findOrFail($id);
         UserAddress::where('user_id', $address->user_id)->update(['is_default' => false]);
         $address->update(['is_default' => true]);
         return response()->json(['status' => true, 'message' => 'Default address updated', 'data' => $address->fresh()]);

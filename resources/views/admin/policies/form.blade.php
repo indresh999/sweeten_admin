@@ -47,7 +47,8 @@
                     </div>
                     <div class="mb-3">
                         <label class="form-label fw-semibold">Content</label>
-                        <textarea name="content" class="form-control" id="contentEditor" rows="20">{{ old('content', $policy->content ?? '') }}</textarea>
+                        <input type="hidden" name="content" id="contentInput" value="{{ old('content', $policy->content ?? '') }}">
+                        <div id="contentEditor" style="min-height:420px;background:#fff;"></div>
                     </div>
                 </div>
             </div>
@@ -87,26 +88,43 @@
     </form>
 </div>
 
+@push('styles')
+<link href="https://cdn.jsdelivr.net/npm/quill@2.0.3/dist/quill.snow.css" rel="stylesheet">
+<style>
+    #contentEditor .ql-editor { min-height: 400px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 14px; }
+    #contentEditor .ql-editor p { margin: 0.5em 0; }
+</style>
+@endpush
+
 @push('scripts')
-<script src="https://cdn.tiny.cloud/1/no-api-key/tinymce/6/tinymce.min.js" referrerpolicy="origin"></script>
+<script src="https://cdn.jsdelivr.net/npm/quill@2.0.3/dist/quill.js"></script>
 <script>
-tinymce.init({
-    selector: '#contentEditor',
-    height: 500,
-    menubar: true,
-    plugins: [
-        'advlist', 'autolink', 'lists', 'link', 'image', 'charmap', 'preview',
-        'anchor', 'searchreplace', 'visualblocks', 'code', 'fullscreen',
-        'insertdatetime', 'media', 'table', 'help', 'wordcount'
-    ],
-    toolbar: 'undo redo | blocks | bold italic forecolor | ' +
-             'alignleft aligncenter alignright alignjustify | ' +
-             'bullist numlist outdent indent | removeformat | help',
-    content_style: 'body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 14px; padding: 16px; }',
-    branding: false,
-    promotion: false,
-    menubar: 'file edit view insert format tools table help',
-});
+    const quill = new Quill('#contentEditor', {
+        theme: 'snow',
+        placeholder: 'Write policy content here...',
+        modules: {
+            toolbar: [
+                [{ header: [1, 2, 3, false] }],
+                ['bold', 'italic', 'underline', 'strike'],
+                [{ color: [] }, { background: [] }],
+                [{ list: 'ordered' }, { list: 'bullet' }],
+                [{ align: [] }],
+                ['link'],
+                ['clean']
+            ]
+        }
+    });
+
+    // Load existing content (from old() on validation errors, or $policy on edit)
+    const initialContent = @json(old('content', $policy->content ?? ''));
+    if (initialContent) {
+        quill.root.innerHTML = initialContent;
+    }
+
+    // Sync Quill HTML into the hidden input before submit
+    document.getElementById('policyForm').addEventListener('submit', function () {
+        document.getElementById('contentInput').value = quill.root.innerHTML;
+    });
 </script>
 @endpush
 </x-app-layout>

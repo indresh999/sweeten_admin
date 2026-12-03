@@ -22,7 +22,7 @@ use App\Http\Controllers\Admin\AdminMonitorController;
 use App\Http\Controllers\Admin\AdminSplashController;
 use App\Http\Controllers\Admin\AdminPolicyController;
 
-Route::middleware(['auth'])->prefix('admin')->name('admin.')->group(function () {
+Route::middleware(['auth', \Spatie\Permission\Middlewares\RoleMiddleware::class . ':admin'])->prefix('admin')->name('admin.')->group(function () {
     Route::get('/dashboard',           [AdminDashboardController::class,'index'])->name('dashboard');
     Route::get('/dashboard/stats',     [AdminDashboardController::class,'stats'])->name('dashboard.stats');
     Route::get('/dashboard/chart',     [AdminDashboardController::class,'chart'])->name('dashboard.chart');

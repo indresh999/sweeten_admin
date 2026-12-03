@@ -6,9 +6,18 @@ use Illuminate\Database\Eloquent\Model;
 
 class Order extends Model
 {
+    protected static function booted(): void
+    {
+        static::updated(function (self $order) {
+            if ($order->wasChanged('status') && $order->status === 'cancelled') {
+                \App\Services\OrderInventory::release($order->id);
+            }
+        });
+    }
+
     protected $fillable = [
         'user_id','shop_id',
-        'total_amount','gst_percent','tax_amount','delivery_charge',
+        'total_amount','gst_percent','gst_amount','tax_amount','delivery_charge',
         'handling_fee','packing_fee','discount_amount','wallet_used','final_amount',
         'coupon_id','coupon_code',
         'status','cancel_reason_id','cancel_remark',
@@ -17,11 +26,13 @@ class Order extends Model
         'address_label','address_line','city','state','pincode','lat','lng',
         'shop_rating','delivery_rating','rated_at',
         'expected_delivery_at',
+        'idempotency_key', 'checkout_fingerprint',
     ];
 
     protected $casts = [
         'total_amount'    => 'decimal:2',
         'tax_amount'      => 'decimal:2',
+        'gst_amount'      => 'decimal:2',
         'delivery_charge' => 'decimal:2',
         'handling_fee'    => 'decimal:2',
         'packing_fee'     => 'decimal:2',

@@ -9,6 +9,6 @@ class WalletTransaction extends Model
     protected $table = 'wallet_transactions';
     public $timestamps = false;
 
-    protected $fillable = ['user_id','type','amount','description','reference_type','reference_id','balance_after'];
+    protected $fillable = ['wallet_id','user_id','type','amount','description','note','reference_type','reference_id','balance_after'];
     protected $casts = ['amount' => 'decimal:2', 'balance_after' => 'decimal:2'];
 }

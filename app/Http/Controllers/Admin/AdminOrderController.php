@@ -57,29 +57,22 @@ class AdminOrderController extends Controller
 
     public function updateStatus(Request $request, int $id)
     {
-        $request->validate(['status'=>'required|in:pending,confirmed,preparing,out_for_delivery,delivered,cancelled']);
-        $order = Order::findOrFail($id);
-        $order->update(['status'=>$request->status]);
-        DeliveryTimeline::create([
-            'order_id'  => $id,
-            'status'    => $request->status,
-            'message'   => 'Status updated to '.$request->status.' by admin',
-            'created_at'=> now(),
-        ]);
-        NotificationService::send($order->user_id, 'Order Update', 'Your order #'.$id.' status: '.ucfirst(str_replace('_',' ',$request->status)), 'order', 'order', $id);
+        $request->validate(['status'=>'required|in:confirmed,preparing,out_for_delivery,cancelled']);
+        $order = $request->status === 'cancelled'
+            ? \App\Services\FulfillmentService::cancel($id)
+            : \App\Services\FulfillmentService::transition($id, $request->status);
+        try {
+            NotificationService::send($order->user_id, 'Order Update', 'Your order #'.$id.' status: '.ucfirst(str_replace('_',' ',$request->status)), 'order', 'order', $id);
+        } catch (\Throwable $e) {
+            \Log::warning('[AdminOrder] Post-commit notification failed for #' . $id);
+        }
         return back()->with('success','Order status updated.');
     }
 
     public function assignDelivery(Request $request, int $id)
     {
         $request->validate(['delivery_boy_id'=>'required|exists:delivery_boys,id']);
-        $order = Order::findOrFail($id);
-        DeliveryAssignment::updateOrCreate(
-            ['order_id'=>$id],
-            ['delivery_boy_id'=>$request->delivery_boy_id,'status'=>'assigned','expected_delivery'=>now()->addMinutes(45)]
-        );
-        DeliveryBoy::where('id',$request->delivery_boy_id)->increment('current_active_orders');
-        DeliveryTimeline::create(['order_id'=>$id,'status'=>'assigned','message'=>'Manually assigned by admin','created_at'=>now()]);
+        \App\Services\FulfillmentService::assign($id, (int) $request->delivery_boy_id);
         return back()->with('success','Delivery boy assigned.');
     }
 
@@ -91,21 +84,19 @@ class AdminOrderController extends Controller
             ->whereColumn('current_active_orders','<','max_active_orders')
             ->having('dist','<=',15)->orderBy('dist')->first();
         if (!$boy) return back()->with('error','No delivery boy available nearby.');
-        DeliveryAssignment::updateOrCreate(['order_id'=>$id],['delivery_boy_id'=>$boy->id,'status'=>'assigned','expected_delivery'=>now()->addMinutes(45)]);
-        $boy->increment('current_active_orders');
-        DeliveryTimeline::create(['order_id'=>$id,'status'=>'assigned','message'=>'Auto-assigned to '.$boy->full_name,'created_at'=>now()]);
+        \App\Services\FulfillmentService::assign($id, (int) $boy->id);
         return back()->with('success','Auto-assigned to '.$boy->full_name.'.');
     }
 
     public function cancel(Request $request, int $id)
     {
         $request->validate(['reason_id'=>'required|exists:cancel_reasons,id','remark'=>'nullable|string|max:500']);
-        $order = Order::findOrFail($id);
-        $order->update(['status'=>'cancelled','cancel_reason_id'=>$request->reason_id,'cancel_remark'=>$request->remark]);
-        if ($order->wallet_used > 0) {
-            optional(\App\Models\AppUser::find($order->user_id))->getOrCreateWallet()?->credit($order->wallet_used,'Refund for Order #'.$id,'order_refund',$id);
+        $order = \App\Services\FulfillmentService::cancel($id, ['cancel_reason_id' => $request->reason_id, 'cancel_remark' => $request->remark]);
+        try {
+            NotificationService::orderCancelled($order->user_id,$id);
+        } catch (\Throwable $e) {
+            \Log::warning('[AdminOrder] Post-commit notification failed for #' . $id);
         }
-        NotificationService::orderCancelled($order->user_id,$id);
         return back()->with('success','Order cancelled.');
     }
 

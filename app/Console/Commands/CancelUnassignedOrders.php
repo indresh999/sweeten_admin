@@ -26,6 +26,7 @@ class CancelUnassignedOrders extends Command
             // Table may not exist — use default
         }
 
+        $timeoutMinutes = max(1, $timeoutMinutes);
         $cutoff = now()->subMinutes($timeoutMinutes);
 
         // Find assignments that are still 'assigned' and were assigned before the cutoff
@@ -42,7 +43,7 @@ class CancelUnassignedOrders extends Command
 
         $cancelReasonId = CancelReason::where('reason', 'like', '%delivery%unavailable%')
             ->orWhere('reason', 'like', '%no delivery%')
-            ->value('id') ?? CancelReason::first()->id ?? 1;
+            ->value('id') ?? CancelReason::query()->value('id');
 
         foreach ($staleAssignments as $assignment) {
             $order = $assignment->order;
@@ -55,57 +56,22 @@ class CancelUnassignedOrders extends Command
                 continue;
             }
 
-            DB::beginTransaction();
             try {
-                // Mark assignment as cancelled
-                $assignment->update(['status' => 'cancelled']);
-
-                // Decrement delivery boy's active orders
-                if ($assignment->delivery_boy_id) {
-                    DB::table('delivery_boys')
-                        ->where('id', $assignment->delivery_boy_id)
-                        ->decrement('current_active_orders');
-                }
-
-                // Cancel the order
-                $order->update([
-                    'status'           => 'cancelled',
+                $cancelled = \App\Services\FulfillmentService::cancel($order->id, [
                     'cancel_reason_id' => $cancelReasonId,
                     'cancel_remark'    => "No delivery partner accepted within {$timeoutMinutes} minutes. Order auto-cancelled.",
-                ]);
-
-                // Refund wallet if used
-                if ($order->wallet_used > 0) {
-                    $user = $order->user;
-                    if ($user) {
-                        $wallet = $user->getOrCreateWallet();
-                        if ($wallet) {
-                            $wallet->credit(
-                                $order->wallet_used,
-                                "Refund for Order #{$order->id} - No delivery partner",
-                                'order_refund',
-                                $order->id
-                            );
-                        }
-                    }
+                ], null, $cutoff);
+                if (!$cancelled) {
+                    continue; // Assignment changed since the initial scan.
                 }
-
-                // Timeline
-                DeliveryTimeline::create([
-                    'order_id'   => $order->id,
-                    'status'     => 'cancelled',
-                    'message'    => "No delivery partner accepted within {$timeoutMinutes} minutes. Order auto-cancelled.",
-                    'created_at' => now(),
-                ]);
-
-                // Notify customer
-                NotificationService::orderCancelled($order->user_id, $order->id);
-
-                DB::commit();
+                try {
+                    NotificationService::orderCancelled($order->user_id, $order->id);
+                } catch (\Throwable $notificationError) {
+                    Log::warning('[Order] Auto-cancel notification failed for #' . $order->id);
+                }
                 $this->info("Cancelled Order #{$order->id}");
                 Log::info("[Order] Auto-cancelled Order #{$order->id} - no delivery partner within {$timeoutMinutes} min");
             } catch (\Exception $e) {
-                DB::rollBack();
                 $this->error("Failed to cancel Order #{$order->id}: {$e->getMessage()}");
                 Log::error("[Order] Auto-cancel failed for Order #{$order->id}: {$e->getMessage()}");
             }

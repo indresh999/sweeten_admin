@@ -85,16 +85,7 @@ class DeliveryController extends Controller
         $newBoy = $this->findNearestBoy($order, $excludeIds);
 
         if ($newBoy) {
-            $currentAssignment->update([
-                'delivery_boy_id'   => $newBoy->id,
-                'status'            => 'assigned',
-                'assigned_at'       => now(),
-                'rejected_at'       => null,
-                'reject_reason_id'  => null,
-                'reject_remark'     => null,
-                'attempts'          => $currentAssignment->attempts + 1,
-            ]);
-            $newBoy->increment('current_active_orders');
+            $currentAssignment = \App\Services\FulfillmentService::assign($order->id, $newBoy->id);
 
             $attemptNum = $currentAssignment->attempts;
             $this->addTimeline(
@@ -161,17 +152,7 @@ class DeliveryController extends Controller
             return response()->json(['status' => false, 'message' => 'No available delivery partner found nearby.'], 404);
         }
 
-        $assignment = DeliveryAssignment::updateOrCreate(
-            ['order_id' => $order->id],
-            [
-                'delivery_boy_id'   => $boy->id,
-                'status'            => 'assigned',
-                'assigned_at'       => now(),
-                'attempts'          => 1,
-                'expected_delivery' => now()->addMinutes(45),
-            ]
-        );
-        $boy->increment('current_active_orders');
+        $assignment = \App\Services\FulfillmentService::assign($order->id, $boy->id);
         $this->addTimeline($order->id, 'assigned', "Delivery partner {$boy->full_name} assigned");
 
         // Notify via DB notification
@@ -232,17 +213,7 @@ class DeliveryController extends Controller
         $order = Order::findOrFail($request->order_id);
         $boy   = DeliveryBoy::findOrFail($request->delivery_boy_id);
 
-        $assignment = DeliveryAssignment::updateOrCreate(
-            ['order_id' => $order->id],
-            [
-                'delivery_boy_id'   => $boy->id,
-                'status'            => 'assigned',
-                'assigned_at'       => now(),
-                'attempts'          => 1,
-                'expected_delivery' => now()->addMinutes($request->expected_minutes ?? 45),
-            ]
-        );
-        $boy->increment('current_active_orders');
+        $assignment = \App\Services\FulfillmentService::assign($order->id, $boy->id, (int) ($request->expected_minutes ?? 45));
         $this->addTimeline($order->id, 'assigned', "Manually assigned to {$boy->full_name}");
 
         // Notify boy
@@ -273,28 +244,7 @@ class DeliveryController extends Controller
             return response()->json(['status' => false, 'errors' => $validator->errors()], 422);
         }
 
-        $boyId = $request->user()->id;
-        $boy = DeliveryBoy::find($boyId);
-
-        if ($boy && $boy->has_pending_submission) {
-            return response()->json([
-                'status'  => false,
-                'message' => 'Cannot accept orders. You have a pending payment submission.',
-            ], 400);
-        }
-
-        $assignment = DeliveryAssignment::where('order_id', $request->order_id)
-            ->where('delivery_boy_id', $boyId)
-            ->where('status', 'assigned')
-            ->firstOrFail();
-
-        $assignment->update(['status' => 'accepted', 'accepted_at' => now()]);
-        $order = Order::where('id', $request->order_id)->firstOrFail();
-        $order->update(['status' => 'confirmed']);
-        $this->addTimeline($request->order_id, 'confirmed', 'Order confirmed — delivery partner is heading to the store');
-        NotificationService::orderConfirmed($order->user_id, $order->id);
-
-        return response()->json(['status' => true, 'message' => 'Order accepted.']);
+        return $this->transition($request, 'accepted');
     }
 
     // ── Reject ─────────────────────────────────────────────
@@ -309,50 +259,9 @@ class DeliveryController extends Controller
             return response()->json(['status' => false, 'errors' => $validator->errors()], 422);
         }
 
-        $rejectedBoyId = $request->user()->id;
-
-        $assignment = DeliveryAssignment::where('order_id', $request->order_id)
-            ->where('delivery_boy_id', $rejectedBoyId)
-            ->where('status', 'assigned')
-            ->firstOrFail();
-
-        $order = Order::findOrFail($request->order_id);
-
-        // Record rejection
-        $assignment->update([
-            'status'            => 'rejected',
-            'rejected_at'       => now(),
-            'reject_reason_id'  => $request->reject_reason_id,
-            'reject_remark'     => $request->reject_remark,
-        ]);
-        DeliveryBoy::where('id', $rejectedBoyId)->decrement('current_active_orders');
-
-        $this->addTimeline(
-            $order->id,
-            'reassigning',
-            "Delivery partner rejected. Finding another partner..."
-        );
-
-        // Try to cascade to next available boy
-        $newBoy = $this->cascadeAssign($order, $assignment, $rejectedBoyId);
-
-        if ($newBoy) {
-            return response()->json([
-                'status'       => true,
-                'message'      => 'Rejected and reassigned to ' . $newBoy->full_name . '.',
-                'reassigned'   => true,
-                'reassigned_to' => $newBoy->full_name,
-            ]);
-        }
-
-        // No more boys available — mark as pending reassignment
-        $this->addTimeline($order->id, 'waiting', 'No delivery partners available. Waiting for new partners to come online.');
-
-        return response()->json([
-            'status'     => true,
-            'message'    => 'Rejected. No delivery partners available right now. Order will be reassigned when a partner becomes available.',
-            'reassigned' => false,
-        ]);
+        // Reassignment is an explicit admin operation; do not mutate another assignment
+        // outside the order lock or send external notifications inside a transaction.
+        return $this->transition($request, 'rejected');
     }
 
     // ── Picked Up ──────────────────────────────────────────
@@ -365,18 +274,7 @@ class DeliveryController extends Controller
             return response()->json(['status' => false, 'errors' => $validator->errors()], 422);
         }
 
-        $boyId = $request->user()->id;
-        $assignment = DeliveryAssignment::where('order_id', $request->order_id)
-            ->where('delivery_boy_id', $boyId)
-            ->firstOrFail();
-        $assignment->update(['status' => 'picked', 'picked_at' => now()]);
-
-        $order = Order::where('id', $request->order_id)->firstOrFail();
-        $order->update(['status' => 'out_for_delivery']);
-        $this->addTimeline($request->order_id, 'out_for_delivery', 'Order picked up and out for delivery');
-        NotificationService::orderOutForDelivery($order->user_id, $order->id);
-
-        return response()->json(['status' => true, 'message' => 'Order picked up.']);
+        return $this->transition($request, 'picked');
     }
 
     // ── Delivered ──────────────────────────────────────────
@@ -390,60 +288,31 @@ class DeliveryController extends Controller
             return response()->json(['status' => false, 'errors' => $validator->errors()], 422);
         }
 
-        $boyId = $request->user()->id;
+        return $this->transition($request, 'delivered');
+    }
 
-        DB::beginTransaction();
+    private function transition(Request $request, string $status): JsonResponse
+    {
+        abort_unless($request->user() instanceof DeliveryBoy, 403, 'Courier authentication required.');
+        $order = \App\Services\FulfillmentService::transition((int) $request->order_id, $status, (int) $request->user()->id, null, $request->only(['reject_reason_id', 'reject_remark']));
         try {
-            $assignment = DeliveryAssignment::where('order_id', $request->order_id)
-                ->where('delivery_boy_id', $boyId)
-                ->firstOrFail();
-            $assignment->update(['status' => 'delivered', 'delivered_at' => now()]);
-
-            $order = Order::where('id', $request->order_id)->firstOrFail();
-            $order->update(['status' => 'delivered']);
-            DeliveryBoy::where('id', $boyId)->decrement('current_active_orders');
-
-            if ($order->payment_method === 'cod') {
-                $order->update(['payment_status' => 'paid']);
-                DeliveryBoy::where('id', $boyId)->increment('wallet_collected', (float) $order->final_amount);
-            }
-
-            $baseEarning = (float) AppSetting::get('delivery_earn_per_order', 30);
-            DeliveryEarning::create([
-                'delivery_boy_id' => $boyId,
-                'order_id'        => $request->order_id,
-                'base_earning'    => $baseEarning,
-                'net_earning'     => $baseEarning,
-                'is_paid'         => false,
-            ]);
-
-            $this->addTimeline($request->order_id, 'delivered', $request->notes ?? 'Order delivered successfully');
-            NotificationService::orderDelivered($order->user_id, $order->id);
-
-            try {
-                $boy = DeliveryBoy::find($boyId);
-                Mail::to($boy->email)->send(new DeliveryOrderDeliveredMail(
-                    $boy->full_name,
-                    $order->id,
-                    $baseEarning
-                ));
-            } catch (\Exception $e) {
-                Log::error('[Delivery] Order delivered email failed: ' . $e->getMessage());
-            }
-
-            DB::commit();
-            Log::info('[Delivery] Order #' . $request->order_id . ' delivered by boy #' . $boyId);
-            return response()->json(['status' => true, 'message' => 'Order marked as delivered.']);
-        } catch (\Exception $e) {
-            DB::rollBack();
-            Log::error('[Delivery] delivered failed: ' . $e->getMessage());
-            return response()->json(['status' => false, 'message' => 'Failed to mark as delivered.'], 500);
+            match ($status) {
+                'accepted' => NotificationService::orderConfirmed($order->user_id, $order->id),
+                'picked' => NotificationService::orderOutForDelivery($order->user_id, $order->id),
+                'delivered' => NotificationService::orderDelivered($order->user_id, $order->id),
+                default => null,
+            };
+        } catch (\Throwable $e) {
+            Log::warning('[Delivery] Post-commit notification failed: ' . $e->getMessage());
         }
+        return response()->json(['status' => true, 'message' => 'Order ' . $status . '.', 'reassigned' => false]);
     }
 
     // ── Timeline ───────────────────────────────────────────
     public function timeline(int $orderId): JsonResponse
     {
+        $boy = request()->user();
+        abort_unless($boy instanceof DeliveryBoy && DeliveryAssignment::where('order_id', $orderId)->where('delivery_boy_id', $boy->id)->exists(), 403, 'Not your assignment.');
         $timeline = DeliveryTimeline::where('order_id', $orderId)->orderBy('created_at')->get();
         return response()->json(['status' => true, 'data' => $timeline]);
     }
@@ -451,11 +320,13 @@ class DeliveryController extends Controller
     // ── Order Tracking (Customer view) ─────────────────────
     public function orderTracking(int $orderId): JsonResponse
     {
+        $user = request()->user();
+        abort_unless($user instanceof \App\Models\AppUser, 403, 'Customer authentication required.');
         $order = Order::with([
             'owner:shop_id,restaurant_name,restaurant_address,latitude,longitude',
             'items',
             'assignment.boy:id,full_name,phone_number,vehicle_type,latitude,longitude',
-        ])->findOrFail($orderId);
+        ])->where('user_id', $user->id)->findOrFail($orderId);
 
         $timeline = DeliveryTimeline::where('order_id', $orderId)->orderBy('created_at')->get();
 
@@ -486,14 +357,17 @@ class DeliveryController extends Controller
     // ── Order Status (lightweight poll) ────────────────────
     public function getOrderStatus(int $orderId): JsonResponse
     {
+        $user = request()->user();
+        abort_unless($user instanceof \App\Models\AppUser, 403, 'Customer authentication required.');
         $order = Order::select('id', 'status', 'payment_status', 'expected_delivery_at', 'updated_at')
-            ->findOrFail($orderId);
+            ->where('user_id', $user->id)->findOrFail($orderId);
         return response()->json(['status' => true, 'data' => $order]);
     }
 
     // ── Pending Assignment (poll for new order) ────────────
     public function pendingAssignment(Request $request): JsonResponse
     {
+        abort_unless($request->user() instanceof DeliveryBoy, 403, 'Courier authentication required.');
         $boyId = $request->user()->id;
         $boy = DeliveryBoy::find($boyId);
 
@@ -526,6 +400,7 @@ class DeliveryController extends Controller
     // ── Delivery Boy's Orders ──────────────────────────────
     public function deliveryBoyOrders(Request $request): JsonResponse
     {
+        abort_unless($request->user() instanceof DeliveryBoy, 403, 'Courier authentication required.');
         $boyId = $request->user()->id;
 
         $assignments = DeliveryAssignment::with([
@@ -543,6 +418,7 @@ class DeliveryController extends Controller
     // ── Delivery Boy Earnings ──────────────────────────────
     public function deliveryBoyEarnings(Request $request): JsonResponse
     {
+        abort_unless($request->user() instanceof DeliveryBoy, 403, 'Courier authentication required.');
         $boyId  = $request->user()->id;
         $period = $request->get('period', 'today');
 

@@ -150,6 +150,7 @@ Route::middleware('auth.token')->group(function () {
     Route::prefix('orders')->group(function () {
         Route::get('/',               [OrderController::class,   'listUserOrders']);
         Route::post('/',              [OrderController::class,   'createOrder']);
+        Route::post('/quote',         [OrderController::class,   'quoteOrder']);
         Route::get('/{id}',           [OrderController::class,   'getOrderById']);
         Route::post('/{id}/cancel',   [OrderController::class,   'cancelOrder']);
         Route::post('/{id}/rate',     [OrderController::class,   'rateOrder']);
@@ -322,7 +323,7 @@ Route::prefix('delivery')->group(function () {
 // ============================================================
 // DELIVERY OPS (delivery boy — auth:sanctum, guard: delivery)
 // ============================================================
-Route::prefix('delivery-ops')->middleware('auth:sanctum')->group(function () {
+Route::prefix('delivery-ops')->middleware('auth:delivery')->group(function () {
     Route::post('/accept',            [DeliveryController::class, 'accept']);
     Route::post('/reject',            [DeliveryController::class, 'reject']);
     Route::post('/picked',            [DeliveryController::class, 'picked']);
@@ -333,42 +334,18 @@ Route::prefix('delivery-ops')->middleware('auth:sanctum')->group(function () {
 });
 
 // Admin-only delivery ops (protected by admin middleware)
-Route::prefix('delivery-ops')->middleware('auth.shop')->group(function () {
-    Route::post('/auto-assign',   [DeliveryController::class, 'autoAssign']);
-    Route::post('/manual-assign', [DeliveryController::class, 'manualAssign']);
-});
+// Global assignment is available only through the authenticated admin web panel.
+// auth.shop is vendor authentication, NOT administrator authorization.
 
 // ============================================================
 // ADMIN — DELIVERY WALLET MANAGEMENT
 // ============================================================
-Route::prefix('admin/delivery-wallet')->middleware('auth.shop')->group(function () {
-    Route::get('/submissions',                [DeliveryWalletController::class, 'adminListSubmissions']);
-    Route::post('/submissions/{id}/verify',   [DeliveryWalletController::class, 'adminVerifySubmission']);
-    Route::get('/boys',                       [DeliveryWalletController::class, 'adminListBoys']);
-    Route::put('/boys/{boyId}/wallet-limit',  [DeliveryWalletController::class, 'adminSetWalletLimit']);
-});
+// Cash verification and global courier limits are admin web-panel operations only.
 
 // ============================================================
 // ADMIN — COUPONS / DEALS / BANNERS
 // ============================================================
-Route::prefix('admin')->group(function () {
-    Route::prefix('coupons')->group(function () {
-        Route::get('/',      [CouponController::class, 'adminIndex']);
-        Route::post('/',     [CouponController::class, 'adminCreate']);
-        Route::put('/{id}',  [CouponController::class, 'adminUpdate']);
-        Route::delete('/{id}',[CouponController::class,'adminDelete']);
-    });
-    Route::prefix('deals')->group(function () {
-        Route::post('/',     [DealController::class, 'adminCreate']);
-        Route::put('/{id}',  [DealController::class, 'adminUpdate']);
-        Route::delete('/{id}',[DealController::class,'adminDelete']);
-    });
-    Route::prefix('banners')->group(function () {
-        Route::get('/',      [BannerController::class, 'activeBanners']);
-        Route::post('/',     [BannerController::class, 'adminCreate']);
-        Route::put('/{id}',  [BannerController::class, 'adminUpdate']);
-        Route::delete('/{id}',[BannerController::class,'adminDelete']);
-    });
-});
+// Disabled: these global mutation routes had no admin authentication. Use the
+// authenticated admin web panel until a dedicated authorized admin API exists.
 
 Route::post('/commission/calculate', [CommissionController::class, 'getCommission']);

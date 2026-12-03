@@ -388,61 +388,19 @@ class ShopController extends Controller
     public function updateOrderStatus(Request $request, int $orderId): JsonResponse
     {
         $validator = Validator::make($request->all(), [
-            'status' => 'required|in:confirmed,preparing,out_for_delivery,delivered,cancelled',
+            'status' => 'required|in:confirmed,preparing,out_for_delivery,cancelled',
             'cancel_reason' => 'nullable|string|max:500',
         ]);
         if ($validator->fails()) {
             return response()->json(['status' => false, 'errors' => $validator->errors()], 422);
         }
 
-        $sid   = $request->user()->shop_id;
-        $order = Order::where('id', $orderId)->where('shop_id', $sid)->first();
+        $sid = (int) $request->user()->shop_id;
+        $order = $request->status === 'cancelled'
+            ? \App\Services\FulfillmentService::cancel($orderId, ['cancel_remark' => $request->cancel_reason], $sid)
+            : \App\Services\FulfillmentService::transition($orderId, $request->status, null, $sid);
 
-        if (!$order) {
-            return response()->json(['status' => false, 'message' => 'Order not found.'], 404);
-        }
-
-        $allowed = match($request->status) {
-            'confirmed'       => ['pending'],
-            'preparing'       => ['confirmed'],
-            'out_for_delivery'=> ['preparing'],
-            'delivered'       => ['out_for_delivery'],
-            'cancelled'       => ['pending', 'confirmed', 'preparing'],
-            default           => [],
-        };
-
-        if (!in_array($order->status, $allowed)) {
-            return response()->json([
-                'status'  => false,
-                'message' => "Cannot move from '{$order->status}' to '{$request->status}'.",
-            ], 422);
-        }
-
-        DB::beginTransaction();
         try {
-            $update = ['status' => $request->status];
-            if ($request->status === 'cancelled' && $request->filled('cancel_reason')) {
-                $update['cancel_remark'] = $request->cancel_reason;
-            }
-            $order->update($update);
-
-            // Timeline
-            $messages = [
-                'confirmed'        => 'Order confirmed by shop',
-                'preparing'        => 'Order is being prepared',
-                'out_for_delivery' => 'Order is ready for pickup',
-                'delivered'        => 'Order delivered successfully',
-                'cancelled'        => 'Order cancelled by shop',
-            ];
-            \DB::table('order_timelines')->insert([
-                'order_id'  => $order->id,
-                'status'    => $request->status,
-                'message'   => $messages[$request->status] ?? 'Status updated',
-                'created_at'=> now(),
-            ]);
-
-            DB::commit();
-
             // Notify customer
             match($request->status) {
                 'confirmed'       => NotificationService::orderConfirmed($order->user_id, $order->id),
@@ -457,10 +415,10 @@ class ShopController extends Controller
                 'message' => 'Order status updated.',
                 'data'    => $order->fresh(),
             ]);
-        } catch (\Exception $e) {
-            DB::rollBack();
-            \Log::error('[ShopController] updateOrderStatus failed: '.$e->getMessage());
-            return response()->json(['status' => false, 'message' => 'Failed to update status.'], 500);
+        } catch (\Throwable $e) {
+            // Fulfillment already committed; notification failures must not suggest a rollback.
+            \Log::warning('[ShopController] status notification failed: '.$e->getMessage());
+            return response()->json(['status' => true, 'message' => 'Order status updated.', 'data' => $order]);
         }
     }
 
@@ -670,9 +628,10 @@ class ShopController extends Controller
         $items = Item::with([
                 'category:id,category_name,image,sort_order',
                 'subcategory:id,name,image,sort_order,category_id',
+                'variants:id,item_id,label,price,offer_price,gst_percent,is_default,status',
             ])
             ->where('shop_id', $id)
-            ->where('status', 1)
+            ->where('status', 'active')
             ->orderBy('display_order')
             ->orderBy('item_name')
             ->get();
@@ -682,7 +641,16 @@ class ShopController extends Controller
             'name'        => $item->item_name,
             'description' => $item->description,
             'price'       => (float) $item->price,
-            'offer_price' => $item->offer_price ? (float) $item->offer_price : null,
+            'offer_price' => $item->offer_price !== null ? (float) $item->offer_price : null,
+            'variants'    => $item->variants->map(fn ($variant) => [
+                'id'          => $variant->id,
+                'label'       => $variant->label,
+                'price'       => (float) $variant->price,
+                'offer_price' => $variant->offer_price !== null ? (float) $variant->offer_price : null,
+                'gst_percent' => $variant->gst_percent !== null ? (float) $variant->gst_percent : null,
+                'is_default'  => (bool) $variant->is_default,
+                'status'      => $variant->status,
+            ])->values(),
             'is_veg'      => (bool) $item->is_veg,
             'is_featured' => (bool) $item->is_featured,
             'badge'       => $item->badge,

@@ -21,6 +21,16 @@ use App\Models\AppSetting;
 use App\Models\DeliveryTimeline;
 use App\Models\ShopReview;
 use App\Services\NotificationService;
+use App\Services\CustomerIdentity;
+use App\Services\CartPricingService;
+use App\Services\CheckoutCharges;
+use App\Services\CheckoutQuoteToken;
+use App\Services\FulfillmentService;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
+use App\Models\Item;
+use App\Models\ItemComboComponent;
+use App\Models\Wallet;
+use Illuminate\Validation\ValidationException;
 
 class OrderController extends Controller
 {
@@ -31,35 +41,21 @@ class OrderController extends Controller
         $dLat = deg2rad($lat2 - $lat1);
         $dLng = deg2rad($lng2 - $lng1);
         $a    = sin($dLat / 2) ** 2 + cos(deg2rad($lat1)) * cos(deg2rad($lat2)) * sin($dLng / 2) ** 2;
+        $a = min(1.0, max(0.0, $a));
         return $r * 2 * atan2(sqrt($a), sqrt(1 - $a));
     }
 
     private function getDeliveryCharge(float $distance, float $orderAmount): float
     {
-        $freeAbove = (float) AppSetting::get('free_delivery_above', 199);
-        if ($orderAmount >= $freeAbove) return 0.0;
-
-        $charge = DB::table('delivery_charges')
-            ->where('status', 1)
-            ->where('min_distance', '<=', $distance)
-            ->where('max_distance', '>=', $distance)
-            ->orderByDesc('priority')
-            ->value('charge_amount');
-
-        return (float) ($charge ?? AppSetting::get('delivery_base_charge', 30));
+        return (new CheckoutCharges)->delivery($distance, $orderAmount);
     }
 
     private function getPlatformFees(float $orderAmount): object
     {
-        $fees = DB::table('platform_fees')
-            ->where('status', 1)
-            ->where(fn($q) => $q->whereNull('min_order_amount')->orWhere('min_order_amount', '<=', $orderAmount))
-            ->orderByDesc('priority')
-            ->first();
-        return $fees ?? (object) ['handling_fee' => 0, 'packing_fee' => 0];
+        return (new CheckoutCharges)->platform($orderAmount);
     }
 
-    private function addTimeline(int $orderId, string $status, string $message = null): void
+    private function addTimeline(int $orderId, string $status, ?string $message = null): void
     {
         DeliveryTimeline::create([
             'order_id'   => $orderId,
@@ -69,28 +65,85 @@ class OrderController extends Controller
         ]);
     }
 
-    // ── Create Order ───────────────────────────────────────
+    public function quoteOrder(Request $request): JsonResponse
+    {
+        // One calculation/validation path; quote mode rolls back its read-lock transaction before any writes.
+        return $this->checkout($request, true);
+    }
+
     public function createOrder(Request $request): JsonResponse
     {
+        return $this->checkout($request, false);
+    }
+
+    // ── Shared checkout engine ─────────────────────────────
+    private function checkout(Request $request, bool $quoteOnly): JsonResponse
+    {
+        CustomerIdentity::enforce($request);
+        if ($request->has('use_wallet')) {
+            if ($request->has('wallet_use') && $request->boolean('wallet_use') !== $request->boolean('use_wallet')) {
+                return response()->json(['status' => false, 'message' => 'Conflicting wallet options.'], 422);
+            }
+            $request->merge(['wallet_use' => $request->input('use_wallet')]);
+        }
+        if ($request->hasHeader('Idempotency-Key')) {
+            $request->merge(['idempotency_key' => $request->header('Idempotency-Key')]);
+        }
         $validator = Validator::make($request->all(), [
             'user_id'              => 'required|exists:app_users,id',
-            'shop_id'              => 'required|exists:app_owner_shops,shop_id',
+            'shop_id'              => 'nullable|integer|exists:app_owner_shops,shop_id',
             'address_id'           => 'required|exists:user_addresses,id',
             'payment_method'       => 'required|in:cod,online,wallet',
             'coupon_code'          => 'nullable|string|max:50',
             'wallet_use'           => 'nullable|boolean',
+            'use_wallet'           => 'nullable|boolean',
+            'expected_amount'      => 'nullable|numeric|min:0',
+            'quote_token'          => 'nullable|string|max:100',
             'special_instructions' => 'nullable|string|max:500',
+            'idempotency_key'      => 'nullable|string|min:16|max:100',
         ]);
         if ($validator->fails()) {
             return response()->json(['status' => false, 'errors' => $validator->errors()], 422);
         }
+        if ($request->payment_method === 'online') {
+            return response()->json([
+                'status' => false, 'code' => 'UNSUPPORTED_PAYMENT_METHOD',
+                'message' => 'Online payment is not supported. Please select cash on delivery.',
+                'errors' => ['payment_method' => ['Online payment requires a verified gateway capture workflow, which is not available.']],
+            ], 422);
+        }
 
         DB::beginTransaction();
         try {
+            $user = AppUser::whereKey($request->user_id)->lockForUpdate()->firstOrFail();
+            $previous = !$quoteOnly && $request->filled('idempotency_key')
+                ? Order::where('user_id', $user->id)->where('idempotency_key', $request->idempotency_key)->first()
+                : null;
+            if (!$request->filled('shop_id')) {
+                $request->merge(['shop_id' => $previous?->shop_id ?? CartItem::where('user_id', $user->id)->value('owner_id')]);
+            }
+            $fingerprint = hash('sha256', json_encode([
+                (int) $request->shop_id, (int) $request->address_id, $request->payment_method,
+                strtoupper(trim($request->coupon_code ?? '')), $request->boolean('wallet_use'),
+                $request->special_instructions,
+            ]));
+            if (!$quoteOnly && $request->filled('idempotency_key')) {
+                if ($previous) {
+                    DB::rollBack();
+                    if (!hash_equals($previous->checkout_fingerprint, $fingerprint)) {
+                        return response()->json(['status' => false, 'message' => 'Idempotency key was used for a different checkout.'], 409);
+                    }
+                    return response()->json(['status' => true, 'message' => 'Order already placed.', 'data' => $previous->load('items')]);
+                }
+            }
             // Validate address belongs to user
             $address = UserAddress::where('id', $request->address_id)
                 ->where('user_id', $request->user_id)
-                ->firstOrFail();
+                ->lockForUpdate()
+                ->first();
+            if (!$address) {
+                throw ValidationException::withMessages(['address_id' => 'Address does not belong to this customer.']);
+            }
 
             // Get cart items for this shop
             $cartItems = CartItem::with([
@@ -99,6 +152,7 @@ class OrderController extends Controller
             ])
             ->where('user_id', $request->user_id)
             ->where('owner_id', $request->shop_id)
+            ->orderBy('item_id')->orderBy('variant_id')->orderBy('id')
             ->lockForUpdate()
             ->get();
 
@@ -106,6 +160,16 @@ class OrderController extends Controller
                 DB::rollBack();
                 return response()->json(['status' => false, 'message' => 'Your cart is empty.'], 422);
             }
+            if (CartItem::where('user_id', $user->id)->where('owner_id', '!=', $request->shop_id)->exists()) {
+                throw ValidationException::withMessages(['shop_id' => 'Your cart contains items from another shop.']);
+            }
+            // Lock the catalog rows, not just the cart, before reserving shared item stock.
+            $components = ItemComboComponent::whereIn('combo_id', $cartItems->pluck('item_id'))
+                ->orderBy('id')->lockForUpdate()->get()->groupBy('combo_id');
+            $catalogIds = $cartItems->pluck('item_id')->merge($components->flatten(1)->pluck('item_id'))->unique();
+            $catalog = Item::whereIn('id', $catalogIds)->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+            $pricing = new CartPricingService;
+            $stockRequired = [];
 
             $minOrder = (float) AppSetting::get('min_order_amount', 0);
 
@@ -115,22 +179,32 @@ class OrderController extends Controller
             $orderItemsData = [];
 
             foreach ($cartItems as $cart) {
-                $item = $cart->item;
-                if (!$item || $item->status !== 'active') {
+                $item = $catalog->get($cart->item_id);
+                if (!$item || $item->status !== 'active' || (int) $item->shop_id !== (int) $request->shop_id) {
                     DB::rollBack();
                     return response()->json(['status' => false, 'message' => "'{$item?->item_name}' is no longer available."], 422);
                 }
+                foreach ($components->get($item->id, collect()) as $component) {
+                    $componentItem = $catalog->get($component->item_id);
+                    if (!$componentItem || $componentItem->status !== 'active'
+                        || (int) $componentItem->shop_id !== (int) $item->shop_id) {
+                        throw ValidationException::withMessages(['item_id' => 'A combo component is no longer available.']);
+                    }
+                    // The finalized reservation/release interface only supports stock on the ordered item.
+                    // Never sell a component-defined combo when that would bypass tracked component stock.
+                    if ($item->track_inventory || $componentItem->track_inventory || $componentItem->isCombo()) {
+                        throw ValidationException::withMessages(['item_id' => 'This combo requires unsupported component inventory reservations and cannot currently be ordered.']);
+                    }
+                }
 
-                // Pick variant by variant_id, fallback to default
-                $variant = $cart->variant_id
-                    ? $item->variants->firstWhere('id', $cart->variant_id)
-                    : ($item->variants->firstWhere('is_default', true) ?? $item->variants->first());
-
-                $mrp       = $variant ? (float) $variant->price       : (float) ($item->price ?? 0);
-                $unitPrice = $variant ? (float) ($variant->offer_price ?: $variant->price) : (float) ($item->offer_price ?: $item->price ?? 0);
-                $gstPct    = $variant ? (float) $variant->gst_percent : 0.0;
-                $lineTotal = $unitPrice * $cart->quantity;
-                $lineGst   = $lineTotal * $gstPct / 100;
+                $variant = $pricing->variant($item, $cart->variant_id, true);
+                $line = $pricing->line($item, $variant, $cart->quantity);
+                $mrp = $line['mrp'];
+                $unitPrice = $line['unit_price'];
+                $gstPct = $line['gst_percent'];
+                $lineTotal = $line['line_total'];
+                $lineGst = $line['gst_amount'];
+                $stockRequired[$item->id] = ($stockRequired[$item->id] ?? 0) + $cart->quantity;
 
                 $totalAmount += $lineTotal;
                 $totalGst    += $lineGst;
@@ -145,13 +219,28 @@ class OrderController extends Controller
                     'gst_amount'  => round($lineGst, 2),
                     'item_snapshot' => [
                         'name'        => $item->item_name,
+                        'item_name'   => $item->item_name,
                         'image'       => is_array($item->images) ? ($item->images[0] ?? null) : null,
                         'category_id' => $item->category_id,
                         'gst_percent' => $gstPct,
+                        'tax_percent' => $line['tax_percent'],
+                        'is_tax_inclusive' => (bool) $item->is_tax_inclusive,
+                        'inventory_reserved' => (bool) $item->track_inventory,
                         'is_veg'      => (bool) $item->is_veg,
                         'variant_label'=> $variant?->label,
                     ],
                 ];
+            }
+            foreach ($stockRequired as $itemId => $quantity) {
+                $item = $catalog[$itemId];
+                if ($quantity > min(50, (int) ($item->max_quantity ?? 50))) {
+                    throw ValidationException::withMessages(['quantity' => 'Combined item quantity exceeds the maximum.']);
+                }
+                if ($item->track_inventory) {
+                    if ($item->stock_quantity < $quantity) {
+                        throw ValidationException::withMessages(['quantity' => "Insufficient stock for {$item->item_name}."]);
+                    }
+                }
             }
 
             if ($totalAmount < $minOrder && $minOrder > 0) {
@@ -160,20 +249,40 @@ class OrderController extends Controller
             }
 
             // Distance & charges
-            $shop           = AppOwnerUser::where('shop_id', $request->shop_id)->firstOrFail();
+            $shop           = AppOwnerUser::where('shop_id', $request->shop_id)->lockForUpdate()->firstOrFail();
+            if ($shop->status !== 'active') {
+                throw ValidationException::withMessages(['shop_id' => 'This shop is currently unavailable.']);
+            }
+            if (!$shop->isOpenNow()) {
+                throw ValidationException::withMessages(['shop_id' => 'This shop is currently closed.']);
+            }
+            foreach ([$address->lat, $address->lng, $shop->latitude, $shop->longitude] as $coordinate) {
+                if ($coordinate === null || !is_numeric($coordinate)) {
+                    throw ValidationException::withMessages(['address_id' => 'Valid delivery and shop coordinates are required.']);
+                }
+            }
+            if (abs((float) $address->lat) > 90 || abs((float) $shop->latitude) > 90
+                || abs((float) $address->lng) > 180 || abs((float) $shop->longitude) > 180) {
+                throw ValidationException::withMessages(['address_id' => 'Coordinates are outside their valid range.']);
+            }
             $distance       = $this->haversine($address->lat ?? 0, $address->lng ?? 0, $shop->latitude ?? 0, $shop->longitude ?? 0);
+            $maxRadius = (float) AppSetting::get('max_delivery_radius_km', 10);
+            if ($maxRadius > 0 && $distance > $maxRadius) {
+                throw ValidationException::withMessages(['address_id' => 'This address is outside the delivery area.']);
+            }
             $deliveryCharge = $this->getDeliveryCharge($distance, $totalAmount);
             $fees           = $this->getPlatformFees($totalAmount);
-            $handlingFee    = (float) ($fees->handling_fee ?? 0);
-            $packingFee     = (float) ($fees->packing_fee  ?? 0);
+            $handlingFee    = max(0, (float) ($fees->handling_fee ?? 0));
+            $packingFee     = max(0, (float) ($fees->packing_fee  ?? 0));
 
             // Coupon
             $discountAmount = 0.0;
             $couponId       = null;
             $couponCode     = null;
+            $coupon = null;
 
             if ($request->filled('coupon_code')) {
-                $coupon = Coupon::where('code', strtoupper($request->coupon_code))->first();
+                $coupon = Coupon::where('code', strtoupper(trim($request->coupon_code)))->lockForUpdate()->first();
                 if (!$coupon || !$coupon->isValid()) {
                     DB::rollBack();
                     return response()->json(['status' => false, 'message' => 'Invalid or expired coupon.'], 422);
@@ -183,20 +292,89 @@ class OrderController extends Controller
                     DB::rollBack();
                     return response()->json(['status' => false, 'message' => 'Coupon usage limit reached.'], 422);
                 }
-                $discountAmount = $coupon->calculateDiscount($totalAmount);
+                $eligibleAmount = collect($orderItemsData)->sum(fn ($line) => $coupon->appliesTo($catalog[$line['item_id']]) ? $line['item_total'] : 0);
+                if ($eligibleAmount <= 0 || $eligibleAmount < (float) $coupon->min_order_amount) {
+                    throw ValidationException::withMessages(['coupon_code' => 'Coupon does not apply to these items or its minimum has not been reached.']);
+                }
+                $discountAmount = $coupon->calculateDiscount($eligibleAmount);
+                // Discounts reduce taxable value, with cent-exact allocation across eligible lines.
+                $eligibleLines = array_filter($orderItemsData, fn ($line) => $coupon->appliesTo($catalog[$line['item_id']]));
+                $shares = $pricing->discountShares(array_map(fn ($line) => $line['item_total'], $eligibleLines), $discountAmount);
+                foreach ($shares as $index => $lineDiscount) {
+                    $orderItemsData[$index]['item_snapshot']['discount_amount'] = $lineDiscount;
+                    $orderItemsData[$index]['gst_amount'] = round(($orderItemsData[$index]['item_total'] - $lineDiscount) * $orderItemsData[$index]['item_snapshot']['tax_percent'] / 100, 2);
+                }
+                $totalGst = array_sum(array_column($orderItemsData, 'gst_amount'));
                 $couponId       = $coupon->id;
                 $couponCode     = $coupon->code;
             }
 
             // Wallet
             $walletUsed = 0.0;
-            if ($request->boolean('wallet_use')) {
-                $wallet      = AppUser::find($request->user_id)?->getOrCreateWallet();
+            $wallet = null;
+            if ($request->boolean('wallet_use') || $request->payment_method === 'wallet') {
+                $wallet = Wallet::where('user_id', $user->id)->lockForUpdate()->first();
                 $payable     = $totalAmount + $totalGst + $deliveryCharge + $handlingFee + $packingFee - $discountAmount;
-                $walletUsed  = min((float) ($wallet?->balance ?? 0), $payable);
+                $walletUsed  = round(min(max(0, (float) ($wallet?->balance ?? 0)), max(0, $payable)), 2);
+                if ($request->payment_method === 'wallet' && $walletUsed < round($payable, 2)) {
+                    throw ValidationException::withMessages(['payment_method' => 'Insufficient wallet balance.']);
+                }
             }
 
             $finalAmount = max(0.0, $totalAmount + $totalGst + $deliveryCharge + $handlingFee + $packingFee - $discountAmount - $walletUsed);
+            $quote = [
+                'subtotal' => round($totalAmount, 2), 'gst_amount' => round($totalGst, 2),
+                'delivery_charge' => round($deliveryCharge, 2), 'handling_fee' => round($handlingFee, 2),
+                'packing_fee' => round($packingFee, 2), 'discount_amount' => round($discountAmount, 2),
+                'wallet_used' => round($walletUsed, 2), 'final_amount' => round($finalAmount, 2),
+            ];
+            // Canonicalize line/component order so identical carts do not depend on DB retrieval order.
+            // Include snapshots as well as amounts: equal totals do not imply equal customer consent.
+            $signedLines = $orderItemsData;
+            usort($signedLines, fn ($a, $b) => strcmp(json_encode($a, JSON_THROW_ON_ERROR), json_encode($b, JSON_THROW_ON_ERROR)));
+            $signedComponents = $components->flatten(1)->map(fn ($component) => [
+                'combo_id' => (int) $component->combo_id, 'item_id' => (int) $component->item_id,
+                'variant_id' => $component->variant_id === null ? null : (int) $component->variant_id,
+                'quantity' => (int) $component->quantity,
+            ])->all();
+            usort($signedComponents, fn ($a, $b) => strcmp(json_encode($a, JSON_THROW_ON_ERROR), json_encode($b, JSON_THROW_ON_ERROR)));
+            $quote['quote_token'] = CheckoutQuoteToken::sign([
+                'version' => 1, 'user_id' => (int) $user->id, 'shop_id' => (int) $shop->shop_id,
+                'shop_coordinates' => [(float) $shop->latitude, (float) $shop->longitude],
+                'lines' => $signedLines, 'components' => $signedComponents,
+                'address' => $address->only(['id', 'user_id', 'label', 'address_line', 'city', 'state', 'pincode', 'lat', 'lng']),
+                'coupon' => $coupon?->only(['id', 'code', 'discount_type', 'discount_value', 'min_order_amount',
+                    'max_discount_amount', 'applicable_to', 'applicable_ids', 'valid_from', 'valid_until']),
+                'payment_method' => $request->payment_method, 'use_wallet' => $request->boolean('wallet_use'),
+                'special_instructions' => $request->special_instructions,
+                'quote' => $quote,
+            ]);
+            if ($quoteOnly) {
+                DB::rollBack();
+                return response()->json(['status' => true, 'data' => $quote]);
+            }
+            if ($request->filled('quote_token') && !hash_equals($quote['quote_token'], $request->quote_token)) {
+                DB::rollBack();
+                return response()->json([
+                    'status' => false, 'code' => 'CHECKOUT_CHANGED',
+                    'message' => 'Your checkout has changed. Please review and confirm a fresh quote.', 'data' => $quote,
+                ], 409);
+            }
+            if ($request->filled('expected_amount')
+                && (int) round((float) $request->expected_amount * 100) !== (int) round($finalAmount * 100)) {
+                DB::rollBack();
+                return response()->json([
+                    'status' => false, 'code' => 'ORDER_TOTAL_CHANGED',
+                    'message' => 'Your order total has changed. Please review the updated quote.', 'data' => $quote,
+                ], 409);
+            }
+
+            // No mutations above this point: quotes and rejected stale totals never reserve inventory or spend money.
+            foreach ($stockRequired as $itemId => $quantity) {
+                if ($catalog[$itemId]->track_inventory) {
+                    $catalog[$itemId]->decrement('stock_quantity', $quantity);
+                }
+            }
 
             // Create order
             $order = Order::create([
@@ -204,6 +382,7 @@ class OrderController extends Controller
                 'shop_id'              => $request->shop_id,
                 'total_amount'         => round($totalAmount, 2),
                 'gst_amount'           => round($totalGst, 2),
+                'tax_amount'           => round($totalGst, 2),
                 'delivery_charge'      => round($deliveryCharge, 2),
                 'handling_fee'         => round($handlingFee, 2),
                 'packing_fee'          => round($packingFee, 2),
@@ -213,7 +392,9 @@ class OrderController extends Controller
                 'coupon_id'            => $couponId,
                 'coupon_code'          => $couponCode,
                 'payment_method'       => $request->payment_method,
-                'payment_status'       => 'pending',
+                'payment_status'       => round($finalAmount, 2) <= 0 ? 'paid' : 'pending',
+                'idempotency_key'      => $request->idempotency_key,
+                'checkout_fingerprint' => $request->filled('idempotency_key') ? $fingerprint : null,
                 'status'               => 'pending',
                 'special_instructions' => $request->special_instructions,
                 'address_label'        => $address->label,
@@ -256,8 +437,7 @@ class OrderController extends Controller
 
             // Debit wallet
             if ($walletUsed > 0) {
-                AppUser::find($request->user_id)?->getOrCreateWallet()
-                    ?->debit($walletUsed, 'Payment for Order #' . $order->id, 'order', $order->id);
+                $wallet->debit($walletUsed, 'Payment for Order #' . $order->id, 'order', $order->id);
             }
 
             // Clear cart
@@ -269,7 +449,11 @@ class OrderController extends Controller
             DB::commit();
 
             // Notify user
-            NotificationService::orderPlaced($request->user_id, $order->id);
+            try {
+                NotificationService::orderPlaced($request->user_id, $order->id);
+            } catch (\Throwable $notificationError) {
+                Log::warning('[Order] Notification failed for #' . $order->id . ': ' . $notificationError->getMessage());
+            }
 
             Log::info('[Order] Created #' . $order->id . ' by user ' . $request->user_id . ' amount ₹' . $finalAmount);
 
@@ -279,7 +463,10 @@ class OrderController extends Controller
                 'data'    => $order->load(['items']),
             ], 201);
 
-        } catch (\Exception $e) {
+        } catch (ValidationException $e) {
+            DB::rollBack();
+            return response()->json(['status' => false, 'errors' => $e->errors()], 422);
+        } catch (\Throwable $e) {
             DB::rollBack();
             Log::error('[Order] createOrder failed: ' . $e->getMessage());
             return response()->json(['status' => false, 'message' => 'Could not place order. Please try again.'], 500);
@@ -297,7 +484,7 @@ class OrderController extends Controller
             return response()->json(['status' => false, 'message' => 'Unauthenticated.'], 401);
         }
 
-        $perPage = min((int) $request->get('per_page', 10), 50);
+        $perPage = max(1, min((int) $request->get('per_page', 10), 50));
         $tab     = $request->get('tab', 'all'); // all | active | past
 
         $query = Order::with([
@@ -332,7 +519,7 @@ class OrderController extends Controller
         $imgUrl  = $shopImg ? asset('storage/' . $shopImg->image_path) : null;
 
         // item name lives in the JSON snapshot column `item`
-        $names     = $items->take(3)->map(fn($i) => ($i->item['item_name'] ?? 'Item'))->join(', ');
+        $names     = $items->take(3)->map(fn($i) => ($i->item['item_name'] ?? $i->item['name'] ?? 'Item'))->join(', ');
         $extra     = max(0, $items->count() - 3);
         $itemsText = $extra > 0 ? "$names +$extra more" : $names;
 
@@ -352,6 +539,7 @@ class OrderController extends Controller
             'handling_fee'  => (float) ($o->handling_fee   ?? 0),
             'packing_fee'   => (float) ($o->packing_fee    ?? 0),
             'discount'      => (float) ($o->discount_amount ?? 0),
+            'wallet_used'   => (float) ($o->wallet_used ?? 0),
             'final_amount'  => (float) $o->final_amount,
             'address'      => trim(implode(', ', array_filter([$o->address_line, $o->city]))),
             'placed_at'    => $o->created_at?->toISOString(),
@@ -381,7 +569,7 @@ class OrderController extends Controller
         }
 
         // Ownership guard — only the order's user can fetch it
-        if ($user && (int) $order->user_id !== (int) $user->id) {
+        if (!$user || (int) $order->user_id !== (int) $user->id) {
             return response()->json(['status' => false, 'message' => 'Forbidden.'], 403);
         }
 
@@ -391,10 +579,10 @@ class OrderController extends Controller
             'status' => true,
             'data'   => array_merge($this->formatOrderSummary($order), [
                 'items'         => $order->items->map(fn($i) => [
-                    'name'       => $i->item['item_name'] ?? 'Item',
+                    'name'       => $i->item['item_name'] ?? $i->item['name'] ?? 'Item',
                     'variant'    => $i->item['variant_label'] ?? null,
                     'qty'        => (int) $i->quantity,
-                    'unit_price' => (float) ($i->offer_price ?: $i->price),
+                    'unit_price' => (float) ($i->offer_price ?? $i->price),
                     'line_total' => (float) $i->item_total,
                     'is_veg'     => (bool) ($i->item['is_veg'] ?? true),
                 ]),
@@ -419,6 +607,7 @@ class OrderController extends Controller
     // ── Cancel Order ───────────────────────────────────────
     public function cancelOrder(Request $request, int $orderId): JsonResponse
     {
+        CustomerIdentity::enforce($request);
         $validator = Validator::make($request->all(), [
             'cancel_reason_id' => 'required|integer|exists:cancel_reasons,id',
             'cancel_remark'    => 'nullable|string|max:500',
@@ -427,30 +616,36 @@ class OrderController extends Controller
             return response()->json(['status' => false, 'errors' => $validator->errors()], 422);
         }
 
-        $order = Order::where('id', $orderId)
-            ->where('user_id', $request->user()->id)
-            ->whereNotIn('status', ['cancelled', 'delivered', 'out_for_delivery'])
-            ->firstOrFail();
-
         DB::beginTransaction();
         try {
-            $order->update([
-                'status'            => 'cancelled',
+            $user = AppUser::whereKey($request->user_id)->lockForUpdate()->firstOrFail();
+            $order = Order::whereKey($orderId)->where('user_id', $user->id)->lockForUpdate()->first();
+            if (!$order) {
+                DB::rollBack();
+                return response()->json(['status' => false, 'message' => 'Order not found.'], 404);
+            }
+            if ($order->status === 'cancelled') {
+                DB::rollBack();
+                return response()->json(['status' => true, 'message' => 'Order already cancelled.', 'data' => $order]);
+            }
+            if (in_array($order->status, ['delivered', 'out_for_delivery'])) {
+                DB::rollBack();
+                return response()->json(['status' => false, 'message' => 'This order can no longer be cancelled.'], 422);
+            }
+            $order = FulfillmentService::cancel($order->id, [
                 'cancel_reason_id'  => $request->cancel_reason_id,
                 'cancel_remark'     => $request->cancel_remark,
             ]);
-
-            // Refund wallet if used
-            if ($order->wallet_used > 0) {
-                AppUser::find($order->user_id)?->getOrCreateWallet()
-                    ?->credit($order->wallet_used, 'Refund for Order #' . $order->id, 'order_refund', $order->id);
-            }
-
-            $this->addTimeline($order->id, 'cancelled', 'Order cancelled by customer');
-            NotificationService::orderCancelled($order->user_id, $order->id);
-
             DB::commit();
+            try {
+                NotificationService::orderCancelled($order->user_id, $order->id);
+            } catch (\Throwable $notificationError) {
+                Log::warning('[Order] Cancellation notification failed for #' . $order->id);
+            }
             return response()->json(['status' => true, 'message' => 'Order cancelled.', 'data' => $order->load('cancelReason')]);
+        } catch (HttpExceptionInterface $e) {
+            DB::rollBack();
+            return response()->json(['status' => false, 'message' => $e->getMessage()], $e->getStatusCode(), $e->getHeaders());
         } catch (\Exception $e) {
             DB::rollBack();
             Log::error('[Order] cancelOrder failed: ' . $e->getMessage());
@@ -508,6 +703,7 @@ class OrderController extends Controller
     // ── Timeline ───────────────────────────────────────────
     public function getOrderTimeline(int $orderId): JsonResponse
     {
+        Order::whereKey($orderId)->where('user_id', CustomerIdentity::enforce(request()))->firstOrFail();
         $timeline = DeliveryTimeline::where('order_id', $orderId)->orderBy('created_at')->get();
         return response()->json(['status' => true, 'data' => $timeline]);
     }
@@ -522,34 +718,40 @@ class OrderController extends Controller
     // ── Reorder ────────────────────────────────────────────
     public function reorder(Request $request, int $orderId): JsonResponse
     {
+        CustomerIdentity::enforce($request);
         $user = $request->user();
         if (!$user) {
             return response()->json(['status' => false, 'message' => 'Unauthenticated.'], 401);
         }
 
-        $order = Order::with('items')->where('id', $orderId)->where('user_id', $user->id)->firstOrFail();
-
-        CartItem::where('user_id', $user->id)
-            ->where('owner_id', $order->shop_id)
-            ->delete();
-
-        foreach ($order->items as $oi) {
-            CartItem::updateOrCreate(
-                [
-                    'user_id'    => $user->id,
-                    'owner_id'   => $order->shop_id,
-                    'item_id'    => $oi->item_id,
-                    'variant_id' => $oi->variant_id,
-                ],
-                [
-                    'quantity'    => $oi->quantity,
-                    'price'       => $oi->price,
-                    'offer_price' => $oi->offer_price,
-                    'item_name'   => $oi->item['name'] ?? '',
-                ]
-            );
-        }
-
-        return response()->json(['status' => true, 'message' => 'Items from this order added to your cart.']);
+        return DB::transaction(function () use ($user, $orderId) {
+            AppUser::whereKey($user->id)->lockForUpdate()->firstOrFail();
+            $order = Order::with('items')->whereKey($orderId)->where('user_id', $user->id)->firstOrFail();
+            if (CartItem::where('user_id', $user->id)->where('owner_id', '!=', $order->shop_id)->exists()) {
+                return response()->json(['status' => false, 'code' => 'DIFFERENT_SHOP', 'message' => 'Clear your other-shop cart before reordering.'], 409);
+            }
+            $pricing = new CartPricingService;
+            $rows = [];
+            foreach ($order->items as $oi) {
+                $item = Item::whereKey($oi->item_id)->where('shop_id', $order->shop_id)->first();
+                if (!$item) {
+                    throw ValidationException::withMessages(['item_id' => 'An ordered item is no longer available.']);
+                }
+                $variant = $pricing->variant($item, $oi->variant_id);
+                $line = $pricing->line($item, $variant, $oi->quantity);
+                $rows[] = [
+                    'user_id' => $user->id, 'owner_id' => $order->shop_id,
+                    'item_id' => $item->id, 'variant_id' => $variant?->id,
+                    'quantity' => $oi->quantity, 'price' => $line['mrp'],
+                    'offer_price' => $line['unit_price'], 'item_name' => $item->item_name,
+                    'variant_label' => $variant?->label,
+                ];
+            }
+            CartItem::where('user_id', $user->id)->delete();
+            foreach ($rows as $row) {
+                CartItem::create($row);
+            }
+            return response()->json(['status' => true, 'message' => 'Items from this order added to your cart at current prices.']);
+        });
     }
 }

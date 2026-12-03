@@ -225,21 +225,8 @@ class AdminDeliveryController extends Controller
             'notes'  => 'nullable|string|max:500',
         ]);
 
-        $submission = DeliveryCashSubmission::findOrFail($id);
+        $submission = \App\Services\FulfillmentCashService::verify($id, $request->action, $request->notes);
         $boy = DeliveryBoy::findOrFail($submission->delivery_boy_id);
-
-        $submission->update([
-            'status'      => $request->action,
-            'admin_notes' => $request->notes,
-            'verified_at' => now(),
-        ]);
-
-        // Clear pending flag if no other pending submissions
-        $hasOtherPending = DeliveryCashSubmission::where('delivery_boy_id', $boy->id)
-            ->where('status', 'pending')
-            ->where('id', '!=', $id)
-            ->exists();
-        $boy->update(['has_pending_submission' => $hasOtherPending]);
 
         // Send email notification
         try {

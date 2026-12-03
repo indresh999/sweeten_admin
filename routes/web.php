@@ -39,7 +39,7 @@ Route::get('/storage', function () {
 
 
 
-Route::prefix('admin')->group(function(){
+Route::middleware(['auth', \Spatie\Permission\Middlewares\RoleMiddleware::class . ':admin'])->prefix('admin')->group(function(){
 
 Route::get('delivery-charge',[DeliveryChargeController::class,'index'])->name('delivery-charge.index');
 
@@ -51,12 +51,12 @@ Route::get('delivery-charge/edit/{id}',[DeliveryChargeController::class,'edit'])
 
 Route::post('delivery-charge/update/{id}',[DeliveryChargeController::class,'update'])->name('delivery-charge.update');
 
-Route::get('delivery-charge/delete/{id}',[DeliveryChargeController::class,'destroy'])->name('delivery-charge.delete');
+Route::delete('delivery-charge/delete/{id}',[DeliveryChargeController::class,'destroy'])->name('delivery-charge.delete');
 
 });
 
 
-Route::prefix('admin')->group(function(){
+Route::middleware(['auth', \Spatie\Permission\Middlewares\RoleMiddleware::class . ':admin'])->prefix('admin')->group(function(){
 
     Route::get('category-commission/{id}',
     [AdminCommissionController::class,'editCategoryCommission']);
@@ -102,7 +102,7 @@ Route::get('startup',[HomeController::class, 'landing_startup'])->name('landing-
 //Route::get('/', [HomeController::class, 'uisheet'])->name('uisheet');
  Route::get('/', [HomeController::class, 'signin'])->name('auth.signin');
 
-Route::group(['middleware' => 'auth'], function () {
+Route::group(['middleware' => ['auth', \Spatie\Permission\Middlewares\RoleMiddleware::class . ':admin']], function () {
     // Permission Module
     Route::get('/role-permission',[RolePermission::class, 'index'])->name('role.permission.list');
     Route::resource('permission',PermissionController::class);
@@ -160,7 +160,7 @@ Route::get('/timeline/{orderId}', [DeliveryBoyAdminController::class, 'timeline'
 });
 });
 
-Route::prefix('admin')->name('admin.')->group(function () {
+Route::middleware(['auth', \Spatie\Permission\Middlewares\RoleMiddleware::class . ':admin'])->prefix('admin')->name('admin.')->group(function () {
     Route::resource('item-categories', \App\Http\Controllers\AdminItemCategoryController::class);
     Route::resource('items', \App\Http\Controllers\AdminItemController::class);
 
@@ -171,7 +171,7 @@ Route::prefix('admin')->name('admin.')->group(function () {
 });
 
 
-Route::prefix('admin')
+Route::middleware(['auth', \Spatie\Permission\Middlewares\RoleMiddleware::class . ':admin'])->prefix('admin')
     ->name('admin.')
     ->group(function () {
 
@@ -185,9 +185,9 @@ Route::prefix('admin')
 Route::get(
     '/admin/get-subcategories/{categoryId}',
     [AdminItemController::class, 'getSubcategories']
-)->name('admin.get-subcategories');
+)->middleware(['auth', \Spatie\Permission\Middlewares\RoleMiddleware::class . ':admin'])->name('admin.get-subcategories');
 
-Route::resource('admin/items', AdminItemController::class);
+Route::resource('admin/items', AdminItemController::class)->middleware(['auth', \Spatie\Permission\Middlewares\RoleMiddleware::class . ':admin']);
 
 
 //App Details Page => 'Dashboard'], function() {
@@ -211,14 +211,14 @@ Route::group(['prefix' => 'special-pages'], function() {
     Route::get('timeline', [HomeController::class, 'timeline'])->name('special-pages.timeline');
 });
 
-Route::prefix('admin')->group(function(){
+Route::middleware(['auth', \Spatie\Permission\Middlewares\RoleMiddleware::class . ':admin'])->prefix('admin')->group(function(){
 
     Route::get('platform-fee', [PlatformFeeController::class,'index'])->name('platform-fee.index');
     Route::get('platform-fee/create', [PlatformFeeController::class,'create'])->name('platform-fee.create');
     Route::post('platform-fee/store', [PlatformFeeController::class,'store'])->name('platform-fee.store');
     Route::get('platform-fee/edit/{id}', [PlatformFeeController::class,'edit'])->name('platform-fee.edit');
     Route::post('platform-fee/update/{id}', [PlatformFeeController::class,'update'])->name('platform-fee.update');
-    Route::get('platform-fee/delete/{id}', [PlatformFeeController::class,'destroy'])->name('platform-fee.delete');
+    Route::delete('platform-fee/delete/{id}', [PlatformFeeController::class,'destroy'])->name('platform-fee.delete');
 
 });
 //Widget Routs
@@ -260,7 +260,7 @@ Route::group(['prefix' => 'forms'], function() {
 });
 
 
-Route::middleware(['auth'])
+Route::middleware(['auth', \Spatie\Permission\Middlewares\RoleMiddleware::class . ':admin'])
     ->prefix('admin')
     ->name('admin.')
     ->group(function () {
@@ -307,14 +307,14 @@ Route::get('/admin/get-category-tax-hsn/{id}', function ($id) {
         'hsn' => $category->hsn,
         'tax' => $category->tax,
     ]);
-});
+})->middleware(['auth', \Spatie\Permission\Middlewares\RoleMiddleware::class . ':admin']);
 
 Route::get('/admin/get-subcategory-parents/{categoryId}', function ($categoryId) {
     return \App\Models\ItemSubcategory::where('category_id', $categoryId)
         ->whereNull('parent_id') // only top level
         ->select('id','name')
         ->get();
-});
+})->middleware(['auth', \Spatie\Permission\Middlewares\RoleMiddleware::class . ':admin']);
 
 require __DIR__.'/web_admin.php';
 require __DIR__.'/web_admin_catalog.php';

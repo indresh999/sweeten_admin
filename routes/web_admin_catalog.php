@@ -6,7 +6,7 @@ use App\Http\Controllers\Admin\AdminSubcategoryController;
 use App\Http\Controllers\Admin\AdminHomeLayoutController;
 use App\Http\Controllers\Admin\AdminShopHomeLayoutController;
 
-Route::middleware(['auth'])->prefix('admin')->name('admin.')->group(function () {
+Route::middleware(['auth', \Spatie\Permission\Middlewares\RoleMiddleware::class . ':admin'])->prefix('admin')->name('admin.')->group(function () {
 
     // Home Layout configurator (categories)
     Route::get('/home-layout',       [AdminHomeLayoutController::class, 'index'])->name('home-layout.index');

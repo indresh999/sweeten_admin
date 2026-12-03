@@ -51,9 +51,12 @@
                     <td>
                         <a href="{{ route('platform-fee.edit',$f->id) }}" class="btn btn-warning btn-sm">Edit</a>
 
-                        <a href="{{ route('platform-fee.delete',$f->id) }}"
-                           onclick="return confirm('Delete this record?')"
-                           class="btn btn-danger btn-sm">Delete</a>
+                        <form action="{{ route('platform-fee.delete',$f->id) }}" method="POST" class="d-inline"
+                              onsubmit="return confirm('Delete this record?')">
+                            @csrf
+                            @method('DELETE')
+                            <button type="submit" class="btn btn-danger btn-sm">Delete</button>
+                        </form>
                     </td>
                 </tr>
                 @endforeach

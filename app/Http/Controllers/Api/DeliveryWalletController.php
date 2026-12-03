@@ -23,6 +23,7 @@ class DeliveryWalletController extends Controller
     // ── Get Wallet Info ──────────────────────────────────────────────
     public function walletInfo(Request $request): JsonResponse
     {
+        abort_unless($request->user() instanceof DeliveryBoy, 403, 'Courier authentication required.');
         $boy = $request->user();
 
         // Check if there's a pending submission from yesterday or earlier
@@ -63,6 +64,7 @@ class DeliveryWalletController extends Controller
     // ── Submit Cash Payment ─────────────────────────────────────────
     public function submitCash(Request $request): JsonResponse
     {
+        abort_unless($request->user() instanceof DeliveryBoy, 403, 'Courier authentication required.');
         $validator = Validator::make($request->all(), [
             'amount'     => 'required|numeric|min:1',
             'screenshot' => 'required|file|mimes:jpeg,png,jpg,pdf|max:5120',
@@ -108,6 +110,12 @@ class DeliveryWalletController extends Controller
 
         DB::beginTransaction();
         try {
+            $boy = DeliveryBoy::whereKey($boy->id)->lockForUpdate()->firstOrFail();
+            if ($boy->has_pending_submission || DeliveryCashSubmission::where('delivery_boy_id', $boy->id)->where('submission_date', today()->toDateString())->exists()
+                || (float) $request->amount > (float) $boy->wallet_collected) {
+                DB::rollBack();
+                return response()->json(['status' => false, 'message' => 'Cash balance or pending submission changed.'], 409);
+            }
             $submission = DeliveryCashSubmission::create([
                 'delivery_boy_id' => $boy->id,
                 'amount'          => $request->amount,
@@ -121,6 +129,7 @@ class DeliveryWalletController extends Controller
                 'wallet_collected'      => max(0, (float) $boy->wallet_collected - $request->amount),
                 'has_pending_submission'=> true,
             ]);
+            DB::commit();
 
             // Send email to admin (optional — we'll notify the delivery boy)
             try {
@@ -133,7 +142,6 @@ class DeliveryWalletController extends Controller
                 Log::error('[DeliveryWallet] Submission email failed: ' . $e->getMessage());
             }
 
-            DB::commit();
             return response()->json([
                 'status'  => true,
                 'message' => 'Payment submitted successfully! Awaiting admin verification.',
@@ -171,55 +179,33 @@ class DeliveryWalletController extends Controller
             return response()->json(['status' => false, 'errors' => $validator->errors()], 422);
         }
 
-        $submission = DeliveryCashSubmission::findOrFail($id);
+        $submission = \App\Services\FulfillmentCashService::verify($id, $request->action, $request->notes);
         $boy = DeliveryBoy::findOrFail($submission->delivery_boy_id);
 
-        DB::beginTransaction();
+        // Send email after verification commits.
         try {
-            $submission->update([
-                'status'      => $request->action,
-                'admin_notes' => $request->notes,
-                'verified_at' => now(),
-            ]);
-
-            // Clear pending flag
-            $hasOtherPending = DeliveryCashSubmission::where('delivery_boy_id', $boy->id)
-                ->where('status', 'pending')
-                ->where('id', '!=', $id)
-                ->exists();
-
-            $boy->update(['has_pending_submission' => $hasOtherPending]);
-
-            // Send email
-            try {
-                if ($request->action === 'approved') {
-                    Mail::to($boy->email)->send(new DeliveryCashApprovedMail(
-                        $boy->full_name,
-                        $submission->amount,
-                        $submission->submission_date
-                    ));
-                } else {
-                    Mail::to($boy->email)->send(new DeliveryCashRejectedMail(
-                        $boy->full_name,
-                        $submission->amount,
-                        $request->notes ?? 'No reason provided'
-                    ));
-                }
-            } catch (\Exception $e) {
-                Log::error('[DeliveryWallet] Verify email failed: ' . $e->getMessage());
+            if ($request->action === 'approved') {
+                Mail::to($boy->email)->send(new DeliveryCashApprovedMail(
+                    $boy->full_name,
+                    $submission->amount,
+                    $submission->submission_date
+                ));
+            } else {
+                Mail::to($boy->email)->send(new DeliveryCashRejectedMail(
+                    $boy->full_name,
+                    $submission->amount,
+                    $request->notes ?? 'No reason provided'
+                ));
             }
-
-            DB::commit();
-            return response()->json([
-                'status'  => true,
-                'message' => 'Submission ' . $request->action . '.',
-                'data'    => $submission->refresh(),
-            ]);
         } catch (\Exception $e) {
-            DB::rollBack();
-            Log::error('[DeliveryWallet] Verify failed: ' . $e->getMessage());
-            return response()->json(['status' => false, 'message' => 'Verification failed.'], 500);
+            Log::error('[DeliveryWallet] Verify email failed: ' . $e->getMessage());
         }
+
+        return response()->json([
+            'status'  => true,
+            'message' => 'Submission ' . $request->action . '.',
+            'data'    => $submission->refresh(),
+        ]);
     }
 
     // ── Admin: Set Wallet Limit ─────────────────────────────────────
@@ -264,22 +250,10 @@ class DeliveryWalletController extends Controller
     // ── Helper: Check pending submissions from previous days ────────
     private function checkPendingSubmissions(DeliveryBoy $boy): void
     {
-        $hasOldPending = DeliveryCashSubmission::where('delivery_boy_id', $boy->id)
-            ->where('status', 'pending')
-            ->where('submission_date', '<', today()->toDateString())
-            ->exists();
-
-        if ($hasOldPending && !$boy->has_pending_submission) {
-            $boy->update(['has_pending_submission' => true]);
-        } elseif (!$hasOldPending && $boy->has_pending_submission) {
-            // Check if today's is also pending
-            $todayPending = DeliveryCashSubmission::where('delivery_boy_id', $boy->id)
-                ->where('status', 'pending')
-                ->where('submission_date', today()->toDateString())
-                ->exists();
-            if (!$todayPending) {
-                $boy->update(['has_pending_submission' => false]);
-            }
-        }
+        DB::transaction(function () use ($boy) {
+            $locked = DeliveryBoy::whereKey($boy->id)->lockForUpdate()->firstOrFail();
+            $locked->update(['has_pending_submission' => DeliveryCashSubmission::where('delivery_boy_id', $boy->id)->where('status', 'pending')->exists()]);
+        });
+        $boy->refresh();
     }
 }

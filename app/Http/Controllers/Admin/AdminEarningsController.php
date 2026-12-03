@@ -53,7 +53,11 @@ class AdminEarningsController extends Controller
         $from = $request->get('from', now()->startOfMonth()->toDateString());
         $to   = $request->get('to',   now()->toDateString());
 
-        $vendors = AppOwnerUser::select('app_owner_shops.*')
+        // MariaDB has no functional-dependency detection under
+        // ONLY_FULL_GROUP_BY, so every selected non-aggregate column of
+        // app_owner_shops must also appear in GROUP BY (all are constant per
+        // PK shop_id — grouping by them changes no rows).
+        $vendors = AppOwnerUser::select('app_owner_shops.shop_id', 'app_owner_shops.restaurant_name', 'app_owner_shops.city')
             ->selectRaw('COUNT(orders.id) as order_count')
             ->selectRaw('SUM(orders.final_amount) as gross_revenue')
             ->selectRaw('SUM(orders.gst_amount) as total_gst')
@@ -61,7 +65,7 @@ class AdminEarningsController extends Controller
             ->leftJoin('orders','orders.shop_id','=','app_owner_shops.shop_id')
             ->where('orders.status','delivered')
             ->whereBetween(DB::raw('DATE(orders.created_at)'),[$from,$to])
-            ->groupBy('app_owner_shops.shop_id')
+            ->groupBy('app_owner_shops.shop_id', 'app_owner_shops.restaurant_name', 'app_owner_shops.city')
             ->orderByDesc('gross_revenue')
             ->paginate(20)->withQueryString();
 
@@ -73,13 +77,14 @@ class AdminEarningsController extends Controller
         $from = $request->get('from', now()->startOfMonth()->toDateString());
         $to   = $request->get('to',   now()->toDateString());
 
-        $boys = DeliveryBoy::select('delivery_boys.*')
+        // Same GROUP BY constraint as vendors(): no `.*` with aggregates.
+        $boys = DeliveryBoy::select('delivery_boys.id', 'delivery_boys.full_name', 'delivery_boys.phone_number')
             ->selectRaw('COUNT(de.id) as delivery_count')
             ->selectRaw('SUM(de.net_earning) as total_earned')
             ->selectRaw('SUM(CASE WHEN de.is_paid=0 THEN de.net_earning ELSE 0 END) as pending_amount')
             ->leftJoin('delivery_earnings as de','de.delivery_boy_id','=','delivery_boys.id')
             ->whereBetween(DB::raw('DATE(de.created_at)'),[$from,$to])
-            ->groupBy('delivery_boys.id')
+            ->groupBy('delivery_boys.id', 'delivery_boys.full_name', 'delivery_boys.phone_number')
             ->orderByDesc('total_earned')
             ->paginate(20)->withQueryString();
 

@@ -40,13 +40,25 @@ class Coupon extends Model
     {
         if ($orderAmount < $this->min_order_amount) return 0;
         if ($this->discount_type === 'flat') {
-            return min((float) $this->discount_value, $orderAmount);
+            return round(max(0, min((float) $this->discount_value, $orderAmount)), 2);
         }
         $discount = $orderAmount * ($this->discount_value / 100);
         if ($this->max_discount_amount) {
             $discount = min($discount, (float) $this->max_discount_amount);
         }
-        return round($discount, 2);
+        return round(max(0, min($discount, $orderAmount)), 2);
+    }
+
+    public function appliesTo(Item $item): bool
+    {
+        $ids = array_map('intval', $this->applicable_ids ?? []);
+        return match ($this->applicable_to ?? 'all') {
+            'all' => true,
+            'shop' => in_array((int) $item->shop_id, $ids, true),
+            'category' => in_array((int) $item->category_id, $ids, true),
+            'item' => in_array((int) $item->id, $ids, true),
+            default => false,
+        };
     }
 
 }

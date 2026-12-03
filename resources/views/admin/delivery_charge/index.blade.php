@@ -36,8 +36,12 @@
 
                     <a href="{{ route('delivery-charge.edit', $row->id) }}" class="btn btn-sm btn-warning">Edit</a>
 
-                    <a href="{{ route('delivery-charge.delete', $row->id) }}" class="btn btn-sm btn-danger"
-                        onclick="return confirm('Delete?')">Delete</a>
+                    <form action="{{ route('delivery-charge.delete', $row->id) }}" method="POST" class="d-inline"
+                        onsubmit="return confirm('Delete?')">
+                        @csrf
+                        @method('DELETE')
+                        <button type="submit" class="btn btn-sm btn-danger">Delete</button>
+                    </form>
 
                 </td>
 
