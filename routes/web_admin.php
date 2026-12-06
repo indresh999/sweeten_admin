@@ -164,3 +164,5 @@ Route::middleware(['auth', \Spatie\Permission\Middlewares\RoleMiddleware::class 
     Route::post('/settings/appinfo',   [AdminSettingsController::class,'updateAppInfo'])->name('settings.appinfo');
     Route::post('/settings/maps',      [AdminSettingsController::class,'updateMaps'])->name('settings.maps');
 });
+
+require __DIR__.'/vendor_location.php';

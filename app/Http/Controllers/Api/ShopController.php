@@ -239,16 +239,17 @@ class ShopController extends Controller
         $shop = $request->user();
 
         $validator = Validator::make($request->all(), [
-            'full_name'           => 'sometimes|string|max:100',
+            'full_name'           => 'missing',
             'phone_number'        => 'sometimes|string|regex:/^[6-9]\d{9}$/|unique:app_owner_shops,phone_number,' . $shop->shop_id . ',shop_id',
-            'restaurant_name'     => 'sometimes|string|max:150',
+            'restaurant_name'     => 'missing',
+            'email'               => 'missing',
             'restaurant_address'  => 'sometimes|string|max:500',
             'city'                => 'sometimes|string|max:100',
             'state'               => 'sometimes|string|max:100',
             'zip_code'            => 'sometimes|string|regex:/^\d{6}$/',
             'country'             => 'nullable|string|max:100',
-            'latitude'            => 'nullable|numeric|between:-90,90',
-            'longitude'           => 'nullable|numeric|between:-180,180',
+            'latitude'            => 'required_with:longitude|numeric|between:-90,90',
+            'longitude'           => 'required_with:latitude|numeric|between:-180,180',
             'gst_number'          => 'nullable|string|regex:/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/',
             'pan_number'          => 'nullable|string|regex:/^[A-Z]{5}[0-9]{4}[A-Z]{1}$/',
             'fssai_number'        => 'nullable|string|max:20',
@@ -577,9 +578,9 @@ class ShopController extends Controller
     {
         $validator = Validator::make($request->all(), [
             'schedules'               => 'required|array|size:7',
-            'schedules.*.day_of_week' => 'required|integer|min:0|max:6',
+            'schedules.*.day_of_week' => 'required|integer|distinct|min:0|max:6',
             'schedules.*.open_time'   => 'required_unless:schedules.*.is_closed,true|date_format:H:i',
-            'schedules.*.close_time'  => 'required_unless:schedules.*.is_closed,true|date_format:H:i',
+            'schedules.*.close_time'  => 'required_unless:schedules.*.is_closed,true|date_format:H:i|after:schedules.*.open_time',
             'schedules.*.is_closed'   => 'nullable|boolean',
         ]);
 
@@ -589,16 +590,19 @@ class ShopController extends Controller
 
         $shopId = $request->user()->shop_id;
 
-        foreach ($request->schedules as $s) {
-            ShopSchedule::updateOrCreate(
-                ['shop_id' => $shopId, 'day_of_week' => $s['day_of_week']],
-                [
-                    'open_time'  => $s['open_time']  ?? '09:00',
-                    'close_time' => $s['close_time'] ?? '21:00',
-                    'is_closed'  => $s['is_closed']  ?? false,
-                ]
-            );
-        }
+        \Illuminate\Support\Facades\DB::transaction(function () use ($shopId, $request) {
+            AppOwnerUser::whereKey($shopId)->lockForUpdate()->firstOrFail();
+            foreach ($request->schedules as $s) {
+                ShopSchedule::updateOrCreate(
+                    ['shop_id' => $shopId, 'day_of_week' => $s['day_of_week']],
+                    [
+                        'open_time'  => $s['open_time']  ?? '09:00',
+                        'close_time' => $s['close_time'] ?? '21:00',
+                        'is_closed'  => $s['is_closed']  ?? false,
+                    ]
+                );
+            }
+        });
 
         return response()->json(['status' => true, 'message' => 'Schedule updated.']);
     }

@@ -91,7 +91,8 @@ class VendorItemController extends Controller
             array_merge($request->all(), ['variants' => $variants]),
             $this->itemRules() + [
                 'category_id'  => 'required|exists:item_categories,id',
-                'variants'     => 'nullable|array',
+                'variants'     => 'nullable|array|max:100',
+                'variants.*.id' => 'missing',
                 'media'        => 'nullable|array|max:10',
                 'media.*'      => 'file|mimes:jpeg,png,jpg,webp,mp4,mov|max:51200', // 50 MB per file
             ]
@@ -151,7 +152,8 @@ class VendorItemController extends Controller
             array_merge($request->all(), ['variants' => $variants]),
             $this->itemRules('sometimes') + [
                 'category_id'    => 'sometimes|exists:item_categories,id',
-                'variants'       => 'nullable|array',
+                'variants'       => 'nullable|array|max:100',
+                'variants.*.id'  => ['sometimes', 'integer', 'distinct', \Illuminate\Validation\Rule::exists('item_variants', 'id')->where('item_id', $id)],
                 'media'          => 'nullable|array|max:10',
                 'media.*'        => 'file|mimes:jpeg,png,jpg,webp,mp4,mov|max:51200',
                 'remove_media'   => 'nullable|array',
@@ -165,6 +167,7 @@ class VendorItemController extends Controller
 
         DB::beginTransaction();
         try {
+            $item = Item::whereKey($id)->where('shop_id', $request->user()->shop_id)->lockForUpdate()->firstOrFail();
             $item->update($this->itemPayload($request, $item));
 
             if ($variants !== null) {
@@ -405,6 +408,11 @@ class VendorItemController extends Controller
     {
         return [
             'item_name'          => "{$presence}|string|max:150",
+            'variants.*.label'   => 'required|string|max:100',
+            'variants.*.price'   => 'required|numeric|gt:0',
+            'variants.*.offer_price' => 'nullable|numeric|min:0|lte:variants.*.price',
+            'variants.*.gst_percent' => 'nullable|numeric|between:0,28',
+            'variants.*.is_default' => 'nullable|boolean',
             'description'        => 'nullable|string|max:2000',
             'item_type'          => 'nullable|in:regular,combo',
             'price'              => 'nullable|numeric|min:0',
@@ -452,7 +460,7 @@ class VendorItemController extends Controller
         }
 
         // Auto-generate slug if item_name changed
-        if (isset($data['item_name'])) {
+        if (isset($data['item_name']) && $data['item_name'] !== $existing?->item_name) {
             $data['slug'] = Str::slug($data['item_name']) . '-' . Str::random(5);
         }
 
@@ -471,7 +479,10 @@ class VendorItemController extends Controller
     {
         if (!$request->filled('variants')) return null;
         $v = is_string($request->variants) ? json_decode($request->variants, true) : $request->variants;
-        return is_array($v) ? $v : null;
+        if (!is_array($v) || !array_is_list($v)) {
+            throw \Illuminate\Validation\ValidationException::withMessages(['variants' => 'Expected a list of product variants.']);
+        }
+        return $v;
     }
 
     private function syncVariants(int $itemId, array $variants, array $existingIds = []): void
@@ -500,7 +511,7 @@ class VendorItemController extends Controller
             ];
 
             if (!empty($v['id'])) {
-                ItemVariant::where('id', $v['id'])->update($data);
+                ItemVariant::where('item_id', $itemId)->where('id', $v['id'])->update($data);
             } else {
                 ItemVariant::create(array_merge($data, ['item_id' => $itemId]));
             }

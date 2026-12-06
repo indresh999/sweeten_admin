@@ -83,6 +83,7 @@
                         <td>
                             <div class="d-flex gap-1">
                                 <a href="{{ route('admin.vendors.show', $v->shop_id) }}" class="btn btn-sm btn-outline-primary py-0 px-2">View</a>
+                                <a href="{{ route('admin.vendors.location.edit', $v) }}" class="btn btn-sm btn-outline-primary py-0 px-2">Set location</a>
                                 <form method="POST" action="{{ route('admin.vendors.toggle', $v->shop_id) }}" class="d-inline">@csrf
                                     <button class="btn btn-sm btn-{{ $v->status==='active'?'outline-warning':'outline-success' }} py-0 px-2">{{ $v->status==='active'?'Deactivate':'Activate' }}</button>
                                 </form>
@@ -130,7 +131,8 @@
                     <span><i class="fas fa-box me-1"></i>{{ $v->items->count() ?? 0 }} items</span>
                 </div>
 
-                <div class="d-flex gap-2">
+                <div class="d-flex flex-wrap gap-2">
+                    <a href="{{ route('admin.vendors.location.edit', $v) }}" class="btn btn-sm btn-outline-primary">Set location</a>
                     <a href="{{ route('admin.vendors.show', $v->shop_id) }}" class="btn btn-sm btn-primary flex-grow-1">View</a>
                     <button type="button" class="btn btn-sm btn-{{ $v->status==='active'?'outline-warning':'outline-success' }} flex-grow-1"
                         onclick="confirmAction('toggle','{{ route('admin.vendors.toggle', $v->shop_id) }}','{{ $v->restaurant_name }}','{{ $v->status==='active'?'Deactivate':'Activate' }}')">
