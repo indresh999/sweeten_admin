@@ -627,7 +627,10 @@ class ShopController extends Controller
         $rating      = round((float) (ShopReview::where('shop_id', $id)->where('is_approved', 1)->avg('rating') ?? 0), 1);
         $reviewCount = (int) ShopReview::where('shop_id', $id)->where('is_approved', 1)->count();
 
-        $images = $shop->images->map(fn($img) => asset('storage/' . $img->image_path))->values();
+        $logo = $shop->images->firstWhere('tag', 'logo');
+        $gallery = $shop->images->where('tag', '!=', 'logo');
+        $cover = $gallery->firstWhere('tag', 'cover') ?? $gallery->first();
+        $images = $gallery->map(fn($img) => $img->url)->filter()->values();
 
         $items = Item::with([
                 'category:id,category_name,image,sort_order',
@@ -706,7 +709,8 @@ class ShopController extends Controller
                     'review_count' => $reviewCount,
                     'is_open'      => $shop->isOpenNow(),
                     'images'       => $images,
-                    'logo_url'     => null,
+                    'logo_url'     => $logo?->url,
+                    'cover_url'    => $cover?->url,
                 ],
                 'menu' => $menu,
             ],
